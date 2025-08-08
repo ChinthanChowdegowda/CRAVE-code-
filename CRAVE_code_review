@@ -1,0 +1,445 @@
+## 1st command
+%python
+%pip install epcpy
+%pip install requests
+
+## 2nd command
+%python
+# IMPORTANT: This method is for TEMPORARY TESTING ONLY.
+# Do NOT hardcode API keys in production scripts or commit them to Git.
+
+# Replace 'YOUR_ACTUAL_API_KEY_HERE' with your API key string
+api_key_to_use = "c502b60d-6505-4061-b970-c7ecd64adc0b"
+
+print(f"API Key variable set (first few chars): {api_key_to_use[:5]}...")
+
+
+## 3rd command
+%python
+dbutils.widgets.dropdown("region_selection", "na", ["na", "eu", "china"], "Select Region")
+
+## 4th command
+%python
+# Install the required modules (run this in a separate cell if you haven't already)
+# %pip install epcpy
+# %pip install requests
+
+import requests
+import sys
+import pandas as pd
+from datetime import datetime, timedelta, date
+from epcpy.epc_schemes import SGTIN, sgtin
+
+# --- START OF MODIFICATION ---
+# Use the api_key_to_use variable that was set in the previous step
+# This assumes 'api_key_to_use' is available in the Databricks notebook's scope.
+# If you are running this as a standalone .py file via a job, you would need
+# to pass the API key via job parameters and assign it here, or use dbutils.secrets.get()
+# if a secret scope was successfully configured.
+API_KEY = api_key_to_use # Assigning the API key from the notebook's environment
+# --- END OF MODIFICATION ---
+
+# HEADERS will be updated dynamically with the region later
+HEADERS = {
+    # --- START OF MODIFICATION ---
+    # Changed 'api-token' to 'Bearer' as it's a more common standard for API token authorization.
+    # If this still fails, please consult the Crave Cloud API documentation for the exact
+    # expected format of the Authorization header (e.g., 'X-API-Key', 'Token', etc.).
+    'Authorization': f'Bearer {API_KEY}',
+    # --- END OF MODIFICATION ---
+    'Content-Type': 'application/json'
+}
+
+START_DATE = (date.today() - timedelta(1)).strftime('%Y-%m-%d')  # Using yesterday's date, yyyy-MM-dd
+
+BASE_URL_LIST = {
+    'shopper': '/v2/archive/shopper',
+    'item': '/v2/archive/shopper_item',
+    'requests': '/v2/archive/request',
+    'feedback': '/v2/archive/feedback'
+}
+
+KEY_LIST = {
+    'shopper': ['id', 'name', 'storeId', 'createdAt', 'itemCount', 'deletedAt', 'dwellMilliseconds', 'shopperId',
+                'type', 'associateId', 'changingRoomId'],
+    'item': ['id', 'shopperArchiveId', 'sku', 'price', 'storeId', 'createdAt', 'itemId',
+             'productId', 'serial', 'title', 'size', 'category', 'color', 'epc'],
+    'requests': ['id', 'status', 'createdBy', 'storeId', 'changingRoomId', 'assignedUserId', 'sku', 'createdAt',
+                  'assignedAt', 'completedAt', 'size', 'color', 'price', 'timeTaken', 'type', 'itemId', 'productId',
+                  "originalRequestId", 'title', 'category'],
+    'feedback': ['id', 'shopperName', 'rating', 'storeId', 'deviceRating', 'createdAt'],
+    'room': ['storeId', 'areaId', 'roomId', 'areaName', 'roomName'],
+    'store': ['externalId', 'storeId', 'storeName'],
+    'user': ['id', 'externalId', 'username', 'email', 'firstName', 'lastName']
+}
+
+FILE_NAME_LIST = {
+    'shopper': 'shopper.csv',
+    'item': 'item.csv',
+    'requests': 'requests.csv',
+    'feedback': 'feedback.csv',
+    'room': 'changingRoom.csv',
+    'store': 'store.csv',
+    'user': 'user.csv'
+}
+
+OPTION_MENU = ['shopper', 'item', 'requests', 'feedback', 'room', 'user']
+
+REGION_LOOKUP = {
+    'na': 'https://na.crave-cloud.com',
+    'eu': 'https://eu.crave-cloud.com',
+    'china': 'https://api.crave-cloud.cn'
+}
+
+# --- START OF MODIFICATION ---
+# Pass the selected_region to the functions that make API calls
+def get_stores(base_url, region):
+    # Add X-Region header to the request
+    local_headers = HEADERS.copy()
+    local_headers['X-Region'] = region
+    
+    # --- ADDED FOR DEBUGGING API KEY ---
+    print(f"DEBUG: Attempting to fetch stores with API Key (first 5 chars): {local_headers['Authorization'][10:15]}...")
+    # --- END ADDITION ---
+
+    store_response = {} # Initialize to an empty dict
+    try:
+        # Make the request and raise an HTTPError for bad responses (4xx or 5xx)
+        store_response_raw = requests.get(f'{base_url}/store', headers=local_headers)
+        store_response_raw.raise_for_status()
+        store_response = store_response_raw.json()
+    except requests.exceptions.RequestException as e:
+        print(f"Error fetching stores from {base_url}/store: {e}")
+        # Print status code and response content for debugging
+        if 'store_response_raw' in locals():
+            print(f"Response status code: {store_response_raw.status_code}")
+            print(f"Response content: {store_response_raw.text}")
+        return [] # Return empty list on request error
+
+    valid_stores = []
+    # Check if 'data' key exists in the response
+    if 'data' in store_response and isinstance(store_response['data'], list):
+        for store in store_response['data']:
+            if 'group' in store and store['group'] != 'DEMO' and store['group'] != 'TEST':
+                valid_stores.append({'storeId': store['id'],
+                                      'externalId': store['externalId'],
+                                      'storeName': store['name']})
+    else:
+        print(f"API response for /store did not contain expected 'data' key or 'data' was not a list.")
+        print(f"Full response received: {store_response}") # Print full response for debugging
+        return [] # Return empty list if 'data' key is missing or not a list
+    return valid_stores
+
+def get_response(url, store_id, next_cursor, region):
+    # Add X-Region header to the request
+    local_headers = HEADERS.copy()
+    local_headers['X-Region'] = region
+    
+    response_data = {} # Initialize to an empty dict
+    try:
+        response_raw = requests.get(url,
+                                    headers=local_headers,
+                                    params={'storeId': store_id,
+                                            'startDate': START_DATE,
+                                            'next': next_cursor})
+        response_raw.raise_for_status()
+        response_data = response_raw.json()
+    except requests.exceptions.RequestException as e:
+        print(f"Error fetching data from {url}: {e}")
+        if 'response_raw' in locals():
+            print(f"Response status code: {response_raw.status_code}")
+            print(f"Response content: {response_raw.text}")
+        # Return a structure that mimics an error response for has_more_fun to handle
+        return {'metadata': {'code': 500, 'message': str(e)}, 'data': {'values': [], 'next': None, 'hasMore': False}}
+
+    return response_data # Return the parsed JSON response
+
+def has_more_fun(base_url, store_id, fun_name, region): # Added region parameter
+    has_more = True
+    next_cursor = None
+    values = []
+    while has_more:
+        BASE_URL = base_url + BASE_URL_LIST[fun_name]
+        # Pass region to get_response
+        response = get_response(BASE_URL, store_id, next_cursor, region)
+        
+        # Check for metadata and code before proceeding
+        if 'metadata' not in response or response['metadata']['code'] != 200:
+            print(f'Error fetching {fun_name}. Error: {response.get("metadata", {}).get("code", "N/A")} {response.get("metadata", {}).get("message", "Unknown Error")}')
+            has_more = False
+        elif 'data' not in response or 'values' not in response['data']: # Ensure 'data' and 'values' exist
+            print(f"API response for {fun_name} did not contain expected 'data' or 'values' key. Full response: {response}")
+            has_more = False
+        else:
+            enhanced_shopper_items = []
+            if fun_name == 'item':
+                for shopper_item in response['data']['values']:
+                    try:
+                        epc = SGTIN(shopper_item['epc'])
+                        # The .update() method modifies in-place and returns None.
+                        # You should create a new dictionary or modify the existing one directly.
+                        shopper_item['pure_uri'] = epc.epc_uri
+                        shopper_item['tag_uri'] = epc.tag_uri(
+                            SGTIN.BinaryCodingScheme.SGTIN_96,
+                            sgtin.SGTINFilterValue.POS_ITEM
+                        )
+                        enhanced_shopper_items.append(shopper_item)
+                    except Exception as e:
+                        # print(f"EPC parsing error for item {shopper_item.get('id')}: {e}") # Optional: for debugging
+                        pass # Keep pass for now as per original comment
+
+            if len(enhanced_shopper_items) != 0:
+                values.extend(enhanced_shopper_items)
+            else:
+                values.extend(response['data']['values'])
+            next_cursor = response['data']['next']
+            has_more = response['data']['hasMore']
+    return values
+
+
+def to_csv(data_list, fun_name):
+    keys = KEY_LIST[fun_name]
+    file_name = FILE_NAME_LIST[fun_name]
+
+    # initialize dataframe with all columns because null values don't appear in data when fetched
+    df = pd.DataFrame(columns=keys)
+    df = pd.concat([df, pd.DataFrame(data_list)], ignore_index=True) # Added ignore_index=True for concat
+
+    # convert floats to dtype Int64 (to handle nulls) to remove floating points
+    for column in df.columns:
+        # print(column) # Keep this for debugging if needed, otherwise comment out
+        if df[column].dtype == 'float64' and column != 'price':
+            # Check if column contains non-finite values before converting to Int64
+            if not pd.api.types.is_float_dtype(df[column]) or df[column].isnull().any():
+                # If there are NaNs or it's not purely float, convert to object/str first then Int64 or keep as is
+                # This is a safer conversion for nullable integers
+                df[column] = df[column].astype('object').fillna(pd.NA).astype('Int64')
+            else:
+                df[column] = df[column].astype('Int64')
+
+
+    df[keys].to_csv(file_name, index=False)
+
+
+def fetch_shoppers(base_url, stores, region): # Added region parameter
+    print(f'Starting Shopper Export')
+    all_shoppers = []
+    for store in stores:
+        print(f'Fetching shoppers for store {get_store_name(store)}')
+        shoppers = has_more_fun(base_url, store['storeId'], 'shopper', region) # Pass region
+        all_shoppers.extend(shoppers)
+    to_csv(all_shoppers, 'shopper')
+    print('Shopper Export Done')
+
+
+def fetch_shopper_items(base_url, stores, region): # Added region parameter
+    print(f'Starting Shopper Item Export')
+    all_shopper_items = []
+    for store in stores:
+        print(f'Fetching shopper_items for store {get_store_name(store)}')
+        shopper_items = has_more_fun(base_url, store['storeId'], 'item', region) # Pass region
+        all_shopper_items.extend(shopper_items)
+    to_csv(all_shopper_items, 'item')
+    print(f'Shopper Item Export Done')
+
+
+def fetch_requests(base_url, stores, region): # Added region parameter
+    print(f'Starting Requests Export')
+    all_requests = []
+    for store in stores:
+        print(f'Fetching requests for store {get_store_name(store)}')
+        shopper_requests = has_more_fun(base_url, store['storeId'], 'requests', region) # Pass region
+        all_requests.extend(shopper_requests)
+    to_csv(all_requests, 'requests')
+    print(f'Requests Export Done')
+
+
+def fetch_feedback(base_url, stores, region): # Added region parameter
+    print(f'Starting Feedback Export')
+    all_feedback = []
+    for store in stores:
+        print(f'Fetching feedback for store {get_store_name(store)}')
+        feedback = has_more_fun(base_url, store['storeId'], 'feedback', region) # Pass region
+        all_feedback.extend(feedback)
+    to_csv(all_feedback, 'feedback')
+    print(f'Feedback Export Done')
+
+
+def fetch_changing_rooms(base_url, stores, region): # Added region parameter
+    print(f'Starting Changing Room Export')
+    all_rooms = []
+    local_headers = HEADERS.copy()
+    local_headers['X-Region'] = region # Add X-Region header
+
+    for store in stores:
+        print(f'Fetching changing rooms for store {get_store_name(store)}')
+        room_response = {} # Initialize to an empty dict
+        try:
+            # Make the request and raise an HTTPError for bad responses (4xx or 5xx)
+            room_response_raw = requests.get(f'{base_url}/changingRoomGroup/store/{store["storeId"]}', headers=local_headers)
+            room_response_raw.raise_for_status()
+            room_response = room_response_raw.json()
+        except requests.exceptions.RequestException as e:
+            print(f"Error fetching changing rooms for store {store['storeId']}: {e}")
+            if 'room_response_raw' in locals():
+                print(f"Response status code: {room_response_raw.status_code}")
+                print(f"Response content: {room_response_raw.text}")
+            continue # Skip to next store on error
+
+        if 'data' in room_response and isinstance(room_response['data'], list):
+            areas = room_response['data']
+            for area in areas:
+                if 'changingRooms' in area and isinstance(area['changingRooms'], list):
+                    for room in area['changingRooms']:
+                        room_view = {'storeId': store['storeId'],
+                                     'areaId': area['changingRoomGroup']['id'],
+                                     'roomId': room['id'],
+                                     'areaName': area['changingRoomGroup']['name'],
+                                     'roomName': room['name']}
+                        all_rooms.append(room_view)
+                else:
+                    print(f"Warning: 'changingRooms' not found or not a list in area: {area}")
+        else:
+            print(f"API response for changing rooms did not contain expected 'data' key or 'data' was not a list for store {store['storeId']}. Full response: {room_response}")
+
+
+    to_csv(all_rooms, 'room')
+    print('Changing Room Export Done')
+
+
+def fetch_users(base_url, stores, region): # Added region parameter
+    print(f'Starting User Export')
+    all_users = []
+    local_headers = HEADERS.copy()
+    local_headers['X-Region'] = region # Add X-Region header
+
+    for store in stores:
+        print(f'Fetching users for store {get_store_name(store)}')
+        user_response = {} # Initialize to an empty dict
+        try:
+            user_response_raw = requests.get(f'{base_url}/user', headers=local_headers, params={'storeId': store["storeId"]})
+            user_response_raw.raise_for_status()
+            user_response = user_response_raw.json()
+        except requests.exceptions.RequestException as e:
+            print(f"Error fetching users for store {store['storeId']}: {e}")
+            if 'user_response_raw' in locals():
+                print(f"Response status code: {user_response_raw.status_code}")
+                print(f"Response content: {user_response_raw.text}")
+            continue # Skip to next store on error
+
+        if 'data' in user_response and isinstance(user_response['data'], list):
+            users = user_response['data']
+            all_users.extend(users)
+        else:
+            print(f"API response for users did not contain expected 'data' key or 'data' was not a list for store {store['storeId']}. Full response: {user_response}")
+
+    to_csv(all_users, 'user')
+    print('User Export Done')
+
+
+if __name__ == '__main__':
+    selected_region = ''
+    selected_stores = []
+
+    # --- START OF MODIFICATION ---
+    # Use dbutils.widgets for region selection instead of sys.argv
+    # This makes the script more user-friendly in Databricks notebooks.
+    # You will need to run a cell like this before running the main script:
+    # dbutils.widgets.dropdown("region_selection", "na", ["na", "eu", "china"], "Select Region")
+    # selected_region = dbutils.widgets.get("region_selection")
+
+    # For now, let's assume 'na' as a default if not run via widget or sys.argv for testing
+    # If you run this directly in a notebook, ensure 'selected_region' is defined
+    # either by a widget or by manually setting it like: selected_region = "na"
+    if 'dbutils' in globals(): # Check if dbutils is available (i.e., running in Databricks notebook)
+        try:
+            selected_region = dbutils.widgets.get("region_selection")
+        except:
+            # Fallback if widget not defined, or for local testing without dbutils
+            if len(sys.argv) > 1:
+                selected_region = sys.argv[1]
+            else:
+                print("No region widget found or sys.argv provided. Defaulting to 'na'.")
+                selected_region = "na" # Default for testing
+    else: # Not in Databricks, assume command line or default
+        if len(sys.argv) > 1:
+            selected_region = sys.argv[1]
+        else:
+            print("No region provided. Defaulting to 'na' for local testing.")
+            selected_region = "na" # Default for local testing
+
+
+    if selected_region not in REGION_LOOKUP:
+        print('Invalid region selected. Region must be one of: na, eu, or china')
+        sys.exit(-1)
+    else:
+        print(f'Selected Region: {selected_region}')
+        region_url = REGION_LOOKUP[selected_region]
+        # Pass the region to get_stores
+        selected_stores = get_stores(region_url, selected_region)
+        
+        # Only proceed if stores were successfully fetched
+        if not selected_stores:
+            print("No valid stores fetched. Exiting script.")
+            sys.exit(-1) # Exit if no stores to process
+
+        to_csv(selected_stores, 'store')
+        print(f'Fetching data for stores: {list(map(get_store_name, selected_stores))}')
+
+        # Handle START_DATE and data fetching options
+        # Original sys.argv parsing for date and options
+        # This part assumes sys.argv[2] is date and subsequent are options
+        # If using dbutils.widgets for date/options, this logic would change.
+        # For simplicity, I'm keeping the sys.argv parsing for date/options
+        # but you might want to convert these to widgets too for better Databricks UX.
+
+        # Initialize START_DATE based on original script's default or sys.argv
+        current_start_date = (date.today() - timedelta(1)).strftime('%Y-%m-%d')
+        data_options_to_fetch = []
+
+        # Check for date argument (sys.argv[2])
+        if len(sys.argv) > 2:
+            try:
+                temp_date = datetime.strptime(sys.argv[2], "%Y-%m-%d").strftime("%Y-%m-%d")
+                if temp_date > (date.today() - timedelta(1)).strftime('%Y-%m-%d'):
+                    print('Invalid Date, please input a date at least yesterday or prior in format yyyy-MM-dd')
+                else:
+                    current_start_date = temp_date
+                    print(f'Date selected: {current_start_date}')
+                    # Collect data options from sys.argv[3:]
+                    data_options_to_fetch = sys.argv[3:]
+            except ValueError:
+                # If sys.argv[2] is not a date, assume it's the first data option
+                print(f'Date not specified, defaulting start date to {current_start_date}')
+                data_options_to_fetch = sys.argv[2:]
+        else:
+            print(f'Date not specified, defaulting start date to {current_start_date}')
+
+
+        # Update the global START_DATE
+        global START_DATE
+        START_DATE = current_start_date
+
+
+        # Iterate through the data options to fetch
+        if not data_options_to_fetch:
+            print("No data types specified to fetch. Please provide arguments like 'shopper', 'item', etc.")
+        else:
+            for option in data_options_to_fetch:
+                if option == 'shopper':
+                    fetch_shoppers(region_url, selected_stores, selected_region) # Pass region
+                elif option == 'item':
+                    fetch_shopper_items(region_url, selected_stores, selected_region) # Pass region
+                elif option == 'requests':
+                    fetch_requests(region_url, selected_stores, selected_region) # Pass region
+                elif option == 'feedback':
+                    fetch_feedback(region_url, selected_stores, selected_region) # Pass region
+                elif option == 'room':
+                    fetch_changing_rooms(region_url, selected_stores, selected_region) # Pass region
+                elif option == 'user':
+                    fetch_users(region_url, selected_stores, selected_region) # Pass region
+                else:
+                    print(f'''
+                    '{option}' not a valid argument.
+                    Valid arguments are: shopper, item, requests, feedback, room, user
+                    If you want to specify a date please enter the date first and then the requests''')
